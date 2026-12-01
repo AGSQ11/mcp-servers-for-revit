@@ -1,16 +1,94 @@
 name: Release
 
 on:
+  # Manual path: push a v* tag (scripts/release.ps1). Path filters are not
+  # evaluated for tag pushes.
+  # Automatic path: a push to main that touches a version file. The prepare job
+  # releases only if the version in server/package.json has no tag yet.
   push:
     tags:
       - 'v*'
+    branches:
+      - main
+    paths:
+      - 'server/package.json'
+      - 'plugin/Properties/AssemblyInfo.cs'
+  workflow_dispatch:
 
 permissions:
   contents: write
   id-token: write
 
+# One release at a time. Do not cancel a release that is already running.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_release: ${{ steps.resolve.outputs.should_release }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve tag and check versions
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          version=$(node -p "require('./server/package.json').version")
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::server/package.json version '$version' is not plain X.Y.Z"
+            exit 1
+          fi
+
+          assembly=$(sed -nE 's/^[[:space:]]*\[assembly: AssemblyVersion\("([^"]*)"\)\].*/\1/p' plugin/Properties/AssemblyInfo.cs)
+          if [ "$assembly" != "$version.0" ]; then
+            echo "::error::plugin/Properties/AssemblyInfo.cs AssemblyVersion is '$assembly' but server/package.json version is '$version'; expected '$version.0'. Plugin and server must ship the same version."
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            should_release=true
+            echo "Tag push: releasing $tag"
+          else
+            if [ "$REF" != "refs/heads/main" ]; then
+              echo "::error::Automatic releases run from main only; this run is on $REF"
+              exit 1
+            fi
+            tag="v$version"
+            rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              should_release=false
+              echo "Tag $tag already exists on the remote: nothing to release"
+            elif [ "$rc" -eq 2 ]; then
+              should_release=true
+              echo "Tag $tag does not exist on the remote: releasing $tag"
+            else
+              echo "::error::git ls-remote failed with exit code $rc"
+              exit 1
+            fi
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "should_release=$should_release" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: windows-latest
 
     steps:
@@ -71,8 +149,10 @@ jobs:
       # (plugin + commandset) thanks to the DeployCommandSet build target.
       # ---------------------------------------------------------------
       - name: Create release assets
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          $version = "${{ github.ref_name }}"
+          $version = $env:RELEASE_TAG
           $outputDir = "release-assets"
           New-Item -ItemType Directory -Force -Path $outputDir
 
@@ -101,6 +181,8 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: release-assets/*.zip
           generate_release_notes: true
         env:

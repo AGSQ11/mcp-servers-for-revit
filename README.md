@@ -266,23 +266,25 @@ mcp-servers-for-revit/
 
 ## Releasing
 
-A single `v*` tag drives the entire release. The [release workflow](.github/workflows/release.yml) automatically:
+A single version drives the entire release. The [release workflow](.github/workflows/release.yml) automatically:
 
 - Builds the Revit plugin + command set for Revit 2020-2026
 - Creates a GitHub release with `mcp-servers-for-revit-vX.Y.Z-Revit<year>.zip` assets
 - Publishes the MCP server to npm as [`mcp-server-for-revit`](https://www.npmjs.com/package/mcp-server-for-revit)
 
-To create a release:
+To create a release, bump the version to `X.Y.Z` in a pull request (`server/package.json`, `server/package-lock.json`, and `AssemblyVersion` / `AssemblyFileVersion` in `plugin/Properties/AssemblyInfo.cs` as `X.Y.Z.0`) and merge it to `main`. When the merge changes `server/package.json` or `plugin/Properties/AssemblyInfo.cs`, the workflow runs; if tag `vX.Y.Z` does not exist yet, it creates the release and the tag, then publishes to npm. If the tag already exists, or the plugin and server versions differ, nothing is released (a version mismatch fails the run). You can also start the workflow by hand from the Actions tab (**Run workflow**, on `main`).
 
-1. Run the bump script (updates `server/package.json`, `server/package-lock.json`, and `plugin/Properties/AssemblyInfo.cs`, then commits and tags):
-   ```powershell
-   ./scripts/release.ps1 -Version X.Y.Z
-   ```
+The tag path still works. Run the bump script, which updates the three files, commits and tags:
 
-2. Push to trigger the workflow:
-   ```bash
-   git push origin main --tags
-   ```
+```powershell
+./scripts/release.ps1 -Version X.Y.Z
+```
+
+then push to trigger the workflow:
+
+```bash
+git push origin main --tags
+```
 
 > [!NOTE]
 > npm publish uses [trusted publishing](https://docs.npmjs.com/trusted-publishers/) via OIDC — no npm token is required. Provenance attestation is generated automatically.
