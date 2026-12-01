@@ -2,35 +2,25 @@
 
 MCP server for interacting with Autodesk Revit through AI assistants like Claude.
 
-This package is the MCP server component of [mcp-servers-for-revit](https://github.com/mcp-servers-for-revit/mcp-servers-for-revit). It exposes Revit operations as MCP tools that AI clients can call. The server communicates with the [Revit plugin](https://github.com/mcp-servers-for-revit/mcp-servers-for-revit) over WebSocket to execute commands inside Revit.
+This is the MCP server component of [mcp-servers-for-revit](https://github.com/AGSQ11/mcp-servers-for-revit). It exposes Revit operations as MCP tools that AI clients can call. The server communicates with the [Revit plugin](https://github.com/AGSQ11/mcp-servers-for-revit) over a loopback TCP connection (`127.0.0.1:8080`, length-prefixed JSON-RPC frames, with a token the plugin writes when the **Revit MCP Switch** is turned on) to execute commands inside Revit.
 
 > [!NOTE]
-> This server requires the mcp-servers-for-revit Revit plugin to be installed and running inside Revit. See the [full project README](https://github.com/mcp-servers-for-revit/mcp-servers-for-revit) for setup instructions.
+> This server requires the mcp-servers-for-revit Revit plugin to be installed and running inside Revit. See the [main README](../README.md) for setup instructions.
 
 ## Setup
 
-**Claude Code**
+> [!WARNING]
+> Do not use the npm package `mcp-server-for-revit` (`npx -y mcp-server-for-revit`). It is the upstream project's server, uses a different protocol, and does not work with this plugin. Build the server from this repository.
+
+The server must run on the same Windows machine and under the same Windows user as Revit. Build it (Node.js 20+) and run `server\build\index.js` with `node`:
 
 ```bash
-claude mcp add mcp-server-for-revit -- npx -y mcp-server-for-revit
+npm install
+npm run build
+claude mcp add mcp-server-for-revit -- node C:\path\to\mcp-servers-for-revit\server\build\index.js
 ```
 
-**Claude Desktop**
-
-Claude Desktop → Settings → Developer → Edit Config → `claude_desktop_config.json`:
-
-```json
-{
-    "mcpServers": {
-        "mcp-server-for-revit": {
-            "command": "npx",
-            "args": ["-y", "mcp-server-for-revit"]
-        }
-    }
-}
-```
-
-Restart Claude Desktop. When you see the hammer icon, the MCP server is connected.
+The path above is an example; use the full path to your clone. For the Claude Desktop configuration and the Revit plugin install, see the [main README](../README.md#mcp-server-setup); for common errors, see its [Troubleshooting](../README.md#troubleshooting) section.
 
 ## Supported Tools
 
