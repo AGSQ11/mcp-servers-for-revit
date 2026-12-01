@@ -109,6 +109,12 @@ If using a release ZIP, the command set is pre-installed inside the plugin. For 
 3. Copy the built DLLs into that folder
 4. Copy `command.json` (from repo root) into `Commands/RevitMCPCommandSet/`
 
+## Connection and Security
+
+- The Revit plugin listens on `127.0.0.1:8080` only (loopback); it is not reachable from other machines.
+- Each time the **Revit MCP Switch** is turned on, the plugin writes a fresh random token to `%LOCALAPPDATA%\mcp-servers-for-revit\token`. The MCP server reads that file on every connection and sends the token with each request; requests without the correct token are rejected.
+- The wire format changed (4-byte length-prefixed frames plus the token), so the Revit plugin/command set and the MCP server must be the same version. An old plugin and a new server (or the reverse) will not work together.
+
 ## Supported Tools
 
 | Tool | Description |

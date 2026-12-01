@@ -2,6 +2,8 @@
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using Autodesk.Revit.UI;
@@ -21,6 +23,12 @@ namespace revit_mcp_plugin.Core
         private Thread _listenerThread;
         private bool _isRunning;
         private int _port = 8080;
+        // 单帧最大字节数 (64 MB)
+        // Maximum size of one frame in bytes (64 MB).
+        private const int MaxFrameBytes = 64 * 1024 * 1024;
+        // 共享令牌，仅在监听器绑定成功后生成
+        // Shared token, generated only after the listener has bound successfully.
+        private string _token;
         private UIApplication _uiApp;
         private ICommandRegistry _commandRegistry;
         private ILogger _logger;
@@ -102,8 +110,19 @@ namespace revit_mcp_plugin.Core
             try
             {
                 _isRunning = true;
-                _listener = new TcpListener(IPAddress.Any, _port);
+                // 仅监听本机回环地址
+                // Listen on the loopback address only.
+                _listener = new TcpListener(IPAddress.Loopback, _port);
+                // TcpListener 默认不独占端口(.NET Framework 4.8 与 .NET 8 均如此)，需显式设置，防止其他进程共享该端口
+                // TcpListener does not use the port exclusively by default (on both .NET Framework 4.8 and
+                // .NET 8), so set it explicitly to stop another process from sharing the port.
+                _listener.ExclusiveAddressUse = true;
                 _listener.Start();
+
+                // 绑定成功后才生成并写入令牌，避免第二个 Revit 实例绑定失败时覆盖第一个实例的令牌
+                // Write the token only after the bind succeeded, so a second Revit instance that
+                // fails to bind does not overwrite the token of the first one.
+                _token = GenerateAndWriteToken();
 
                 _listenerThread = new Thread(ListenForClients)
                 {
@@ -111,10 +130,39 @@ namespace revit_mcp_plugin.Core
                 };
                 _listenerThread.Start();              
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 _isRunning = false;
+                _token = null;
+                try { _listener?.Stop(); } catch (Exception) { }
+                _listener = null;
+                _logger.Error("Failed to start socket service: {0}", ex.Message);
             }
+        }
+
+        // 生成 32 字节随机令牌(十六进制)并写入 %LOCALAPPDATA%\mcp-servers-for-revit\token
+        // Generate a 32-byte random token (hex) and write it to %LOCALAPPDATA%\mcp-servers-for-revit\token.
+        private static string GenerateAndWriteToken()
+        {
+            byte[] bytes = new byte[32];
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(bytes);
+            }
+
+            var sb = new StringBuilder(bytes.Length * 2);
+            foreach (byte b in bytes)
+            {
+                sb.Append(b.ToString("x2"));
+            }
+            string token = sb.ToString();
+
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "mcp-servers-for-revit");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "token"), token, new UTF8Encoding(false));
+            return token;
         }
 
         public void Stop()
@@ -171,17 +219,15 @@ namespace revit_mcp_plugin.Core
 
             try
             {
-                byte[] buffer = new byte[8192];
-
                 while (_isRunning && tcpClient.Connected)
                 {
-                    // 读取客户端消息
-                    // Read client messages.
-                    int bytesRead = 0;
+                    // 读取客户端消息 (4 字节大端长度 + UTF-8 JSON)
+                    // Read client messages (4-byte big-endian length + UTF-8 JSON).
+                    byte[] frame;
 
                     try
                     {
-                        bytesRead = stream.Read(buffer, 0, buffer.Length);
+                        frame = ReadFrame(stream);
                     }
                     catch (IOException)
                     {
@@ -189,23 +235,42 @@ namespace revit_mcp_plugin.Core
                         // Client disconnected.
                         break;
                     }
+                    catch (InvalidDataException ex)
+                    {
+                        // 帧过大: 返回错误并断开
+                        // Frame too large: send an error and disconnect.
+                        WriteFrame(stream, CreateErrorResponse(null, JsonRPCErrorCodes.InvalidRequest, ex.Message), null);
+                        break;
+                    }
 
-                    if (bytesRead == 0)
+                    if (frame == null)
                     {
                         // 客户端断开连接
                         // Client disconnected.
                         break;
                     }
 
-                    string message = Encoding.UTF8.GetString(buffer, 0, bytesRead);
-                    System.Diagnostics.Trace.WriteLine($"收到消息: {message}\nReceived message: {message}");
+                    string message = Encoding.UTF8.GetString(frame);
+
+                    // 分发前先校验令牌；失败则返回错误并关闭连接，不执行任何命令
+                    // Check the token before any dispatch; on failure send an error and close, run nothing.
+                    string requestId;
+                    if (!IsAuthorized(message, out requestId))
+                    {
+                        WriteFrame(stream, CreateErrorResponse(requestId, JsonRPCErrorCodes.Unauthorized,
+                            "Unauthorized: missing or invalid token"), requestId);
+                        break;
+                    }
+
+                    // 不记录消息内容，因为其中包含令牌
+                    // The message content is not logged because it carries the token.
+                    System.Diagnostics.Trace.WriteLine($"收到消息: {frame.Length} 字节\nReceived message: {frame.Length} bytes");
 
                     string response = ProcessJsonRPCRequest(message);
 
                     // 发送响应
                     // Send response.
-                    byte[] responseData = Encoding.UTF8.GetBytes(response);
-                    stream.Write(responseData, 0, responseData.Length);
+                    WriteFrame(stream, response, requestId);
                 }
             }
             catch(Exception)
@@ -216,6 +281,110 @@ namespace revit_mcp_plugin.Core
             {
                 tcpClient.Close();
             }
+        }
+
+        // 读取一个完整的帧；连接在帧边界处关闭时返回 null
+        // Read one complete frame; returns null if the connection closed on a frame boundary.
+        private static byte[] ReadFrame(Stream stream)
+        {
+            byte[] header = new byte[4];
+            int got = ReadFully(stream, header, 4);
+            if (got == 0) return null;
+            if (got < 4) throw new IOException("Connection closed in the middle of a frame header");
+
+            long length = ((long)header[0] << 24) | ((long)header[1] << 16) | ((long)header[2] << 8) | header[3];
+            if (length > MaxFrameBytes)
+            {
+                // 先检查长度再分配内存
+                // Check the length before allocating.
+                throw new InvalidDataException(
+                    $"Frame of {length} bytes exceeds the maximum of {MaxFrameBytes} bytes");
+            }
+
+            byte[] body = new byte[length];
+            if (ReadFully(stream, body, (int)length) < length)
+                throw new IOException("Connection closed in the middle of a frame");
+            return body;
+        }
+
+        private static int ReadFully(Stream stream, byte[] buffer, int count)
+        {
+            int total = 0;
+            while (total < count)
+            {
+                int n = stream.Read(buffer, total, count - total);
+                if (n == 0) break;
+                total += n;
+            }
+            return total;
+        }
+
+        // 写入一个帧；响应超过最大帧大小时改发错误响应
+        // Write one frame; if the response exceeds the maximum frame size, send an error instead.
+        private void WriteFrame(Stream stream, string json, string requestId)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes(json);
+            if (payload.Length > MaxFrameBytes)
+            {
+                payload = Encoding.UTF8.GetBytes(CreateErrorResponse(requestId, JsonRPCErrorCodes.InternalError,
+                    $"Response of {payload.Length} bytes exceeds the maximum frame size of {MaxFrameBytes} bytes"));
+            }
+
+            // 头部和正文合并为一次写入
+            // Header and body go out in a single write.
+            byte[] frame = new byte[4 + payload.Length];
+            frame[0] = (byte)(payload.Length >> 24);
+            frame[1] = (byte)(payload.Length >> 16);
+            frame[2] = (byte)(payload.Length >> 8);
+            frame[3] = (byte)payload.Length;
+            Buffer.BlockCopy(payload, 0, frame, 4, payload.Length);
+            stream.Write(frame, 0, frame.Length);
+        }
+
+        // 校验请求对象顶层的 "token" 字段；同时尽量取出请求 ID 以便返回错误
+        // Check the top-level "token" field of the request; also extract the request id, if any, for error replies.
+        private bool IsAuthorized(string message, out string requestId)
+        {
+            requestId = null;
+            string supplied = null;
+
+            try
+            {
+                JObject obj = JObject.Parse(message);
+
+                JToken id = obj["id"];
+                if (id != null && id.Type != JTokenType.Null)
+                    requestId = id.ToString();
+
+                JToken tokenField = obj["token"];
+                if (tokenField != null && tokenField.Type == JTokenType.String)
+                    supplied = (string)tokenField;
+            }
+            catch (JsonException)
+            {
+                // 无法解析即视为未授权
+                // Unparseable counts as unauthorized.
+            }
+
+            return FixedTimeEquals(_token, supplied);
+        }
+
+        // 常量时间比较 (net48 没有 CryptographicOperations.FixedTimeEquals)
+        // Constant-time comparison (CryptographicOperations.FixedTimeEquals does not exist on net48).
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+        private static bool FixedTimeEquals(string expected, string supplied)
+        {
+            if (expected == null || supplied == null) return false;
+
+            byte[] a = Encoding.UTF8.GetBytes(expected);
+            byte[] b = Encoding.UTF8.GetBytes(supplied);
+
+            int diff = a.Length ^ b.Length;
+            for (int i = 0; i < a.Length; i++)
+            {
+                diff |= a[i] ^ (i < b.Length ? b[i] : 0);
+            }
+            return diff == 0;
         }
 
         private string ProcessJsonRPCRequest(string requestJson)
